@@ -1,0 +1,194 @@
+name: Build OpenSSL for Windows
+# Without run-name, GitHub names each run after the commit message.
+run-name: Build OpenSSL${{ inputs.version && format(' {0}', inputs.version) || '' }} for Windows${{ inputs.publish && ' and publish' || '' }}
+
+# Builds OpenSSL from source with CMakeLists.txt (Release and Debug install trees) for
+# Windows x64 and arm64, tests the install trees and, when started manually with
+# "publish" checked, uploads the archives to the GitHub release named after the OpenSSL
+# version, updates the release description, and uploads the source archive to the
+# "sources" release. This automates the steps described in README.md.
+#
+# To build a new version of OpenSSL, add its source archive URL and SHA256 to
+# CMakeLists.txt and update the default version below.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: OpenSSL version (must be listed in CMakeLists.txt)
+        required: true
+        default: 3.5.10
+      publish:
+        description: Upload the archives to the GitHub release named after the version
+        type: boolean
+        default: false
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+env:
+  OPENSSL_VERSION: ${{ inputs.version || '3.5.10' }}
+  # Used if the runner has no Strawberry Perl. OpenSSL's Configure script needs a native
+  # Windows Perl (the Perl of Git for Windows cannot be used); the x64 Perl also runs
+  # on arm64 Windows.
+  STRAWBERRY_PERL_URL: https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip
+  STRAWBERRY_PERL_SHA256: 6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            platform: x64
+            runner: windows-2022
+          - arch: arm64
+            platform: ARM64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Perl
+        id: perl
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path $perl)) {
+            $zip = Join-Path '${{ runner.temp }}' 'strawberry-perl.zip'
+            Invoke-WebRequest -Uri $env:STRAWBERRY_PERL_URL -OutFile $zip -UseBasicParsing
+            $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+            if ($hash -ne $env:STRAWBERRY_PERL_SHA256) { throw "SHA256 mismatch for Strawberry Perl: $hash" }
+            $dir = Join-Path '${{ runner.temp }}' 'strawberry-perl'
+            Expand-Archive $zip $dir
+            $perl = Join-Path $dir 'perl\bin\perl.exe'
+          }
+          & $perl -v | Select-Object -Skip 1 -First 1
+          "command=$perl" >> $env:GITHUB_OUTPUT
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # No Visual Studio environment is needed: while configuring, CMake gets the
+          # environment from vcvarsall.bat of the Visual Studio instance it selected.
+          cmake --version | Select-Object -First 1
+          cmake -S . -B build -A ${{ matrix.platform }} `
+            "-DOPENSSL_VERSION:STRING=$env:OPENSSL_VERSION" `
+            "-DPERL_COMMAND:FILEPATH=${{ steps.perl.outputs.command }}"
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          $started = Get-Date
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          "Build took $([math]::Round(((Get-Date) - $started).TotalMinutes, 1)) minutes"
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $multiConfig = Get-ChildItem build -Directory -Filter "OpenSSL_$($env:OPENSSL_VERSION.Replace('.', '_'))-install-msvc*"
+          if (@($multiConfig).Count -ne 1) { throw "Expected one install tree folder in build, found: $($multiConfig.Name -join ', ')" }
+          foreach ($config in 'Release', 'Debug') {
+            cmake "-DOPENSSL_ROOT_DIR=$(Join-Path $multiConfig.FullName $config)" -DARCH=${{ matrix.arch }} `
+              "-DVERSION=$env:OPENSSL_VERSION" '-DWORK_DIR=${{ runner.temp }}/test' -P scripts/test-openssl.cmake
+            if ($LASTEXITCODE -ne 0) { throw "Test of the $config install tree failed" }
+          }
+
+      - name: Validate SBOM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Official SPDX validator (https://github.com/spdx/tools-python)
+          python -m pip install --disable-pip-version-check --quiet spdx-tools==0.8.5
+          if ($LASTEXITCODE -ne 0) { throw 'Installing spdx-tools failed' }
+          $multiConfig = Get-ChildItem build -Directory -Filter "OpenSSL_$($env:OPENSSL_VERSION.Replace('.', '_'))-install-msvc*"
+          foreach ($config in 'Release', 'Debug') {
+            $sbom = Join-Path $multiConfig.FullName "$config/openssl.spdx.json"
+            pyspdxtools --infile $sbom
+            if ($LASTEXITCODE -ne 0) { throw "Invalid SPDX document: $sbom" }
+            "Valid SPDX document: $sbom"
+          }
+
+      - name: Collect archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory dist | Out-Null
+          $archives = Get-ChildItem build -Recurse -File -Filter "OpenSSL_$($env:OPENSSL_VERSION.Replace('.', '_'))-install-msvc*.tar.gz"
+          if (@($archives).Count -ne 3) { throw "Expected 3 archives, found: $($archives.Name -join ', ')" }
+          $archives | Copy-Item -Destination dist
+          Get-ChildItem dist | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            "| $($_.Name) | $([math]::Round($_.Length / 1MB, 1)) MB | ``$hash`` |" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+          # Source archive, for the "sources" release.
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            Get-ChildItem build -Recurse -File -Filter "openssl-$env:OPENSSL_VERSION.tar.gz" | Select-Object -First 1 | Copy-Item -Destination dist
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openssl-build-win-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload release assets and update the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          version_underscore="${OPENSSL_VERSION//./_}"
+
+          if gh release view "${OPENSSL_VERSION}" > /dev/null 2>&1; then
+            gh release upload "${OPENSSL_VERSION}" OpenSSL_${version_underscore}*.tar.gz --clobber
+          else
+            gh release create "${OPENSSL_VERSION}" OpenSSL_${version_underscore}*.tar.gz --title "${OPENSSL_VERSION}" \
+              --notes "Built from source by the Build OpenSSL for Windows workflow." --target "${GITHUB_SHA}"
+          fi
+
+          # Update the release description (as in "update release description" in README.md):
+          # list all archives of the release, including those uploaded earlier (for example
+          # for other Visual Studio versions), with their SHA256 and MD5.
+          mkdir all
+          gh release download "${OPENSSL_VERSION}" --pattern "OpenSSL_${version_underscore}*" --dir all
+          download_url_base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${OPENSSL_VERSION}"
+          for path in all/OpenSSL_${version_underscore}*; do
+            file="${path##*/}"
+            sha256=$(sha256sum "${path}" | cut -f1 -d" ")
+            md5=$(md5sum "${path}" | cut -f1 -d" ")
+            echo -e "* [${file}](${download_url_base}/${file})\n  * SHA256: \`${sha256}\`\n  * MD5: \`${md5}\`"
+          done > description.md
+          cat description.md
+          gh release edit "${OPENSSL_VERSION}" --notes-file description.md
+
+          # Source archive ("upload a new source archive" in README.md), if not uploaded yet.
+          source_archive="openssl-${OPENSSL_VERSION}.tar.gz"
+          if [ -f "${source_archive}" ]; then
+            if gh release view sources --json assets --jq '.assets[].name' | grep -qx "${source_archive}"; then
+              echo "${source_archive} is already in the sources release"
+            else
+              gh release upload sources "${source_archive}"
+            fi
+          fi
