@@ -5,8 +5,8 @@ run-name: Build OpenSSL${{ inputs.version && format(' {0}', inputs.version) || '
 # Builds OpenSSL from source with CMakeLists.txt (Release and Debug install trees) for
 # Windows x64 and arm64, tests the install trees and, when started manually with
 # "publish" checked, uploads the archives to the GitHub release named after the OpenSSL
-# version, updates the release description, and uploads the source archive to the
-# "sources" release. This automates the steps described in README.md.
+# version and updates the release description. This automates the steps described in
+# README.md.
 #
 # To build a new version of OpenSSL, add its source archive URL and SHA256 to
 # CMakeLists.txt and update the default version below.
@@ -128,10 +128,6 @@ jobs:
             $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
             "| $($_.Name) | $([math]::Round($_.Length / 1MB, 1)) MB | ``$hash`` |" | Add-Content $env:GITHUB_STEP_SUMMARY
           }
-          # Source archive, for the "sources" release.
-          if ('${{ matrix.arch }}' -eq 'x64') {
-            Get-ChildItem build -Recurse -File -Filter "openssl-$env:OPENSSL_VERSION.tar.gz" | Select-Object -First 1 | Copy-Item -Destination dist
-          }
 
       - uses: actions/upload-artifact@v7
         with:
@@ -182,13 +178,3 @@ jobs:
           done > description.md
           cat description.md
           gh release edit "${OPENSSL_VERSION}" --notes-file description.md
-
-          # Source archive ("upload a new source archive" in README.md), if not uploaded yet.
-          source_archive="openssl-${OPENSSL_VERSION}.tar.gz"
-          if [ -f "${source_archive}" ]; then
-            if gh release view sources --json assets --jq '.assets[].name' | grep -qx "${source_archive}"; then
-              echo "${source_archive} is already in the sources release"
-            else
-              gh release upload sources "${source_archive}"
-            fi
-          fi
