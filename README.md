@@ -1,8 +1,7 @@
 
 # Slicer-OpenSSL
 
-Pre-built OpenSSL packages for Windows (x64 and arm64), used by [3D Slicer](https://github.com/Slicer/Slicer), and the
-OpenSSL source archives used for building them.
+Pre-built OpenSSL packages for Windows (x64 and arm64), used by [3D Slicer](https://github.com/Slicer/Slicer).
 
 OpenSSL is built from source with [CMakeLists.txt](CMakeLists.txt). The [Build OpenSSL for Windows](.github/workflows/build-windows.yml)
 workflow, for x64 and arm64:
@@ -11,11 +10,16 @@ workflow, for x64 and arm64:
   without the HTML documentation) with Strawberry Perl, which it downloads if the runner has none
 * tests both install trees with [scripts/test-openssl.cmake](scripts/test-openssl.cmake) (see below)
 * when started manually with "publish" checked, uploads the three archives per architecture to the release named after
-  the OpenSSL version, lists all archives of the release with their SHA256 and MD5 in the release description, and
-  uploads the source archive to the [sources release](https://github.com/Slicer/Slicer-OpenSSL/releases/tag/sources)
-  if it is not there yet
+  the OpenSSL version, and lists all archives of the release with their SHA256 and MD5 in the release description
 
 A build takes about 25 minutes for x64 and 35 minutes for arm64 on GitHub's runners.
+
+The [sources release](https://github.com/Slicer/Slicer-OpenSSL/releases/tag/sources) contains OpenSSL 1.0 and 1.1
+source archives, some of them patched. Slicer versions that use OpenSSL 1.1 download them to build OpenSSL from source
+on Linux and macOS, so they must be kept. Since OpenSSL 3, OpenSSL publishes its source archives with their SHA256 as
+GitHub release assets ([OpenSSL releases](https://github.com/openssl/openssl/releases)). This repository and Slicer
+download them from there, so they are not copied to the sources release. The SBOM of each package records the source
+archive URL and SHA256.
 
 ## Publish a new version
 
